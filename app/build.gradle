@@ -2,6 +2,8 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
 }
+def ver = new Properties()
+rootProject.file('version.properties').withInputStream { ver.load(it) }
 android {
     namespace 'com.rafi.browser'
     compileSdk 34
@@ -9,8 +11,16 @@ android {
         applicationId 'com.rafi.browser'
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode ver.VERSION_CODE.toInteger()
+        versionName ver.VERSION_NAME
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

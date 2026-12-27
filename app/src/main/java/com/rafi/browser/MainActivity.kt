@@ -1,60 +1,327 @@
 package com.rafi.browser
 
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.*
 import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Bundle
+import android.os.*
 import android.util.Patterns
 import android.view.View
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.EditText
-import android.widget.ProgressBar
+import android.webkit.*
+import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
+import androidx.activity.result.contract.ActivityResultContracts.*
+import org.json.*
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val homeUrl = "https://www.google.com"
+    private val tabs = mutableListOf<WebView>()
+    private var current = 0
+    private val web get() = tabs[current]
+    private val desktop = mutableSetOf<WebView>()
+    private lateinit var holder: FrameLayout
+    private lateinit var bar: EditText
+    private lateinit var progress: ProgressBar
+    private lateinit var tabButton: Button
+    private val prefs by lazy { getSharedPreferences("browser", MODE_PRIVATE) }
+    private val extDir by lazy { File(filesDir, "ext").apply { mkdirs() } }
+
+    private var pending: ByteArray? = null
+    private val saver = registerForActivityResult(CreateDocument("*/*")) { uri ->
+        val data = pending
+        if (uri != null && data != null) try {
+            contentResolver.openOutputStream(uri)!!.use { it.write(data) }
+            toast("Saved")
+        } catch (e: Exception) { toast("Save failed: ${e.message}") }
+    }
+    private val scriptPicker = registerForActivityResult(OpenDocument()) { uri ->
+        if (uri != null) try {
+            addScript(contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() })
+        } catch (e: Exception) { toast("Could not read file") }
+    }
+    private var upload: ValueCallback<Array<Uri>>? = null
+    private val uploader = registerForActivityResult(StartActivityForResult()) { r ->
+        upload?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(r.resultCode, r.data))
+        upload = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        val web = findViewById<WebView>(R.id.web)
-        val bar = findViewById<EditText>(R.id.urlBar)
-        val progress = findViewById<ProgressBar>(R.id.progress)
-
-        web.settings.javaScriptEnabled = true
-        web.settings.domStorageEnabled = true
-        web.webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                bar.setText(url)
-            }
-        }
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView, value: Int) {
-                progress.progress = value
-                progress.visibility = if (value < 100) View.VISIBLE else View.INVISIBLE
-            }
-        }
+        holder = findViewById(R.id.holder)
+        bar = findViewById(R.id.urlBar)
+        progress = findViewById(R.id.progress)
+        tabButton = findViewById(R.id.tabs)
 
         bar.setOnEditorActionListener { _, _, _ ->
             web.loadUrl(toUrl(bar.text.toString().trim()))
             web.requestFocus()
             true
         }
-        findViewById<Button>(R.id.back).setOnClickListener { if (web.canGoBack()) web.goBack() }
-        findViewById<Button>(R.id.forward).setOnClickListener { if (web.canGoForward()) web.goForward() }
-        findViewById<Button>(R.id.reload).setOnClickListener { web.reload() }
-        findViewById<Button>(R.id.home).setOnClickListener { web.loadUrl(homeUrl) }
+        click(R.id.back) { if (web.canGoBack()) web.goBack() }
+        click(R.id.forward) { if (web.canGoForward()) web.goForward() }
+        click(R.id.reload) { web.reload() }
+        click(R.id.home) { web.loadUrl(homeUrl) }
+        click(R.id.capture) { capture() }
+        click(R.id.tabs) { showTabs() }
+        findViewById<View>(R.id.menu).setOnClickListener { showMenu(it) }
         onBackPressedDispatcher.addCallback(this) {
-            if (web.canGoBack()) web.goBack() else finish()
+            if (web.canGoBack()) web.goBack() else if (tabs.size > 1) closeTab(current) else finish()
         }
-        web.loadUrl(homeUrl)
+
+        val saved = JSONArray(prefs.getString("tabs", "[]"))
+        val last = prefs.getInt("current", 0)
+        for (i in 0 until saved.length()) newTab(saved.getString(i))
+        if (tabs.isEmpty()) newTab(homeUrl) else select(last.coerceIn(0, tabs.size - 1))
+    }
+
+    override fun onPause() {
+        super.onPause()
+        prefs.edit().putString("tabs", JSONArray(tabs.map { it.url ?: homeUrl }).toString())
+            .putInt("current", current).apply()
+    }
+
+    private fun click(id: Int, f: () -> Unit) = findViewById<View>(id).setOnClickListener { f() }
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    private fun isWeb(url: String?) = url != null && (url.startsWith("http://") || url.startsWith("https://"))
+
+    private fun newTab(url: String?): WebView {
+        val w = WebView(this)
+        w.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportMultipleWindows(true)
+        }
+        w.webViewClient = object : WebViewClient() {
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (view === tabs.getOrNull(current)) bar.setText(url)
+            }
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                if (view === tabs.getOrNull(current)) bar.setText(url)
+                if (!isReload && isWeb(url)) addHistory(url)
+            }
+            override fun onPageFinished(view: WebView, url: String) = runExtensions(view, url)
+        }
+        w.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, value: Int) {
+                if (view !== tabs.getOrNull(current)) return
+                progress.progress = value
+                progress.visibility = if (value < 100) View.VISIBLE else View.INVISIBLE
+            }
+            override fun onCreateWindow(view: WebView, dialog: Boolean, gesture: Boolean, msg: Message): Boolean {
+                if (!gesture) return false
+                (msg.obj as WebView.WebViewTransport).webView = newTab(null)
+                msg.sendToTarget()
+                return true
+            }
+            override fun onShowFileChooser(view: WebView, cb: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
+                upload?.onReceiveValue(null)
+                upload = cb
+                return try { uploader.launch(p.createIntent()); true }
+                catch (e: ActivityNotFoundException) { upload = null; false }
+            }
+        }
+        w.setDownloadListener { url, agent, disposition, mime, _ ->
+            if (!isWeb(url)) { toast("This download type is not supported"); return@setDownloadListener }
+            val req = DownloadManager.Request(Uri.parse(url))
+            CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
+            req.addRequestHeader("User-Agent", agent)
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            val name = URLUtil.guessFileName(url, disposition, mime)
+            try {
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+                (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+                toast("Downloading $name")
+            } catch (e: Exception) { toast("Download failed: ${e.message}") }
+        }
+        tabs.add(w)
+        holder.addView(w)
+        select(tabs.size - 1)
+        if (url != null) w.loadUrl(url)
+        return w
+    }
+
+    private fun select(i: Int) {
+        current = i
+        tabs.forEachIndexed { n, w -> w.visibility = if (n == i) View.VISIBLE else View.GONE }
+        bar.setText(web.url ?: "")
+        progress.visibility = View.INVISIBLE
+        tabButton.text = tabs.size.toString()
+    }
+
+    private fun closeTab(i: Int) {
+        val w = tabs.removeAt(i)
+        holder.removeView(w)
+        desktop.remove(w)
+        w.destroy()
+        if (i < current) current--
+        if (tabs.isEmpty()) newTab(homeUrl) else select(current.coerceAtMost(tabs.size - 1))
+    }
+
+    private fun list(title: String, items: List<String>, pick: (Int) -> Unit): AlertDialog.Builder =
+        AlertDialog.Builder(this).setTitle(title).setItems(items.toTypedArray()) { _, i -> pick(i) }
+
+    private fun showTabs() {
+        val names = tabs.mapIndexed { i, w -> (if (i == current) "● " else "") + (w.title?.ifBlank { null } ?: w.url ?: "New tab") }
+        list("Tabs", names) { select(it) }
+            .setPositiveButton("New tab") { _, _ -> newTab(homeUrl) }
+            .setNegativeButton("Close current") { _, _ -> closeTab(current) }.show()
+    }
+
+    private fun showMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions")
+            .forEachIndexed { i, s -> menu.menu.add(0, i, i, s) }
+        menu.menu.findItem(2).setCheckable(true).isChecked = web in desktop
+        menu.setOnMenuItemClickListener {
+            when (it.itemId) {
+                0 -> newTab(homeUrl)
+                1 -> savePage()
+                2 -> toggleDesktop()
+                3 -> showHistory()
+                4 -> js("document.documentElement.outerHTML") { s -> showText("Page source", s, "page-source.txt") }
+                5 -> input("Run script on this page", "document.title") { code -> js(code) { r -> showText("Result", r, "result.txt") } }
+                6 -> showExtensions()
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun toggleDesktop() {
+        val on = desktop.add(web)
+        if (!on) desktop.remove(web)
+        web.settings.userAgentString = if (on)
+            WebSettings.getDefaultUserAgent(this).replace(Regex("\\(.*?\\)"), "(X11; Linux x86_64)")
+                .replace("Mobile ", "").replace("Version/4.0 ", "")
+        else null
+        web.settings.useWideViewPort = on
+        web.settings.loadWithOverviewMode = on
+        web.reload()
+    }
+
+    private fun savePage() {
+        val tmp = File(cacheDir, "page.mht")
+        val name = (web.title ?: "page").replace(Regex("[\\\\/:*?\"<>|]"), "_").take(60)
+        web.saveWebArchive(tmp.path, false) { path ->
+            if (path == null) toast("Could not save this page")
+            else { pending = tmp.readBytes(); saver.launch("$name.mht") }
+        }
+    }
+
+    private fun addHistory(url: String) {
+        val old = JSONArray(prefs.getString("history", "[]"))
+        if (old.length() > 0 && old.getString(0) == url) return
+        val new = JSONArray().put(url)
+        for (i in 0 until minOf(old.length(), 499)) new.put(old.getString(i))
+        prefs.edit().putString("history", new.toString()).apply()
+    }
+
+    private fun showHistory() {
+        val h = JSONArray(prefs.getString("history", "[]"))
+        val items = List(h.length()) { h.getString(it) }
+        list("History", items) { web.loadUrl(items[it]) }
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Clear") { _, _ -> prefs.edit().remove("history").apply() }.show()
+    }
+
+    private fun js(code: String, done: (String) -> Unit) {
+        web.evaluateJavascript(code) { raw ->
+            done(if (raw == null) "" else JSONTokener(raw).nextValue().toString())
+        }
+    }
+
+    private fun capture() {
+        if (!isWeb(web.url)) { toast("Open a web page first"); return }
+        val script = assets.open("capture.js").bufferedReader().use { it.readText() }
+        js("(function(){$script\nreturn capture();})()") { s -> showText("Capture", s, "capture.txt") }
+    }
+
+    private fun showText(title: String, text: String, file: String) {
+        val view = TextView(this).apply {
+            this.text = if (text.length > 30000) text.take(30000) + "\n… (Save for full text)" else text
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(32, 16, 32, 16)
+        }
+        AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(view) })
+            .setPositiveButton("Save") { _, _ -> pending = text.toByteArray(); saver.launch(file) }
+            .setNeutralButton("Copy") { _, _ ->
+                try {
+                    (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
+                        .setPrimaryClip(ClipData.newPlainText(title, text))
+                } catch (e: Exception) { toast("Too large to copy, use Save") }
+            }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun input(title: String, hint: String, done: (String) -> Unit) {
+        val box = EditText(this).apply { this.hint = hint; minLines = 4 }
+        AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setPositiveButton("OK") { _, _ -> done(box.text.toString()) }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    // ---- Extensions (user scripts) ----
+    private fun meta(code: String, key: String) =
+        Regex("//\\s*@$key\\s+(.+)").findAll(code).map { it.groupValues[1].trim() }.toList()
+
+    private fun addScript(code: String) {
+        if (meta(code, "match").isEmpty()) { toast("Add a line like: // @match https://example.com/*"); return }
+        val name = (meta(code, "name").firstOrNull() ?: "script").replace(Regex("[^\\w -]"), "_").take(40)
+        File(extDir, "$name.js").writeText(code)
+        File(extDir, "$name.off").delete()
+        toast("Added $name. Reload the page.")
+    }
+
+    private fun showExtensions() {
+        val files = extDir.listFiles()?.sortedBy { it.name } ?: emptyList()
+        val names = files.map { (if (it.extension == "js") "ON   " else "OFF  ") + it.nameWithoutExtension }
+        list("Extensions", names) { i ->
+            val f = files[i]
+            AlertDialog.Builder(this).setTitle(f.nameWithoutExtension)
+                .setPositiveButton("On / Off") { _, _ ->
+                    f.renameTo(File(extDir, f.nameWithoutExtension + if (f.extension == "js") ".off" else ".js"))
+                }
+                .setNeutralButton("View code") { _, _ -> showText(f.name, f.readText(), f.nameWithoutExtension + ".js") }
+                .setNegativeButton("Delete") { _, _ -> f.delete() }.show()
+        }
+            .setPositiveButton("Import file") { _, _ -> scriptPicker.launch(arrayOf("*/*")) }
+            .setNeutralButton("Paste code") { _, _ -> input("New script", "// @name My script\n// @match https://example.com/*") { addScript(it) } }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun glob(p: String, s: String) =
+        Regex(p.split("*").joinToString(".*") { Regex.escape(it) }).matches(s)
+
+    // Scheme, host and path are checked separately so a * in the host cannot match another site.
+    private fun matches(pattern: String, url: String): Boolean {
+        val m = Regex("(\\*|https?)://([^/]+)(/.*)").matchEntire(pattern) ?: return false
+        val (scheme, host, path) = m.destructured
+        val u = Uri.parse(url)
+        val h = u.host ?: return false
+        val hostOk = host == "*" || h == host || (host.startsWith("*.") && (h == host.drop(2) || h.endsWith(host.drop(1))))
+        val full = (u.encodedPath ?: "/") + (u.encodedQuery?.let { "?$it" } ?: "")
+        return (scheme == "*" || scheme == u.scheme) && hostOk && glob(path, full.ifEmpty { "/" })
+    }
+
+    private fun runExtensions(view: WebView, url: String) {
+        if (!isWeb(url)) return
+        extDir.listFiles()?.filter { it.extension == "js" }?.forEach { f ->
+            val code = f.readText()
+            if (meta(code, "match").any { matches(it, url) })
+                view.evaluateJavascript("(function(){\n$code\n})();", null)
+        }
     }
 
     private fun toUrl(text: String): String = when {
-        text.startsWith("http://") || text.startsWith("https://") -> text
+        isWeb(text) -> text
         Patterns.WEB_URL.matcher(text).matches() -> "https://$text"
         else -> "https://www.google.com/search?q=" + Uri.encode(text)
     }
