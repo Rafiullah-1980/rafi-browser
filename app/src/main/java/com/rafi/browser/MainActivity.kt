@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
             val ssl = File(filesDir, "openssl.cnf")
             ssl.writeText("openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = def\n[def]\nGroups = x25519:prime256v1\n")
             android.system.Os.setenv("OPENSSL_CONF", ssl.absolutePath, true)
-            TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n")
+            TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n" + prefs.getString("torrc", "") + "\n")
             startService(Intent(this, TorService::class.java).setAction(TorService.ACTION_START))
         } catch (e: Exception) { toast("Tor did not start: ${e.message}") }
         val ready = Runnable { tor = on; prefs.edit().putBoolean("tor", on).apply(); done(); if (on) watchTor(0, -1) }
@@ -233,7 +233,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
-        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions", "Use Tor", "Tor log")
+        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions", "Use Tor", "Tor log", "Open in Tor Browser", "Tor settings")
             .forEachIndexed { i, s -> menu.menu.add(0, i, i, s) }
         menu.menu.findItem(2).setCheckable(true).isChecked = web in desktop
         menu.menu.findItem(7).setCheckable(true).isChecked = tor
@@ -247,6 +247,17 @@ class MainActivity : ComponentActivity() {
                 5 -> input("Run script on this page", "document.title") { code -> js(code) { r -> showText("Result", r, "result.txt") } }
                 6 -> showExtensions()
                 7 -> toggleTor()
+                10 -> {
+                    val box = android.widget.EditText(this).apply { setText(prefs.getString("torrc", "")); minLines = 4 }
+                    android.app.AlertDialog.Builder(this).setTitle("Extra Tor settings").setView(box)
+                        .setPositiveButton("Save") { _, _ ->
+                            prefs.edit().putString("torrc", box.text.toString()).apply()
+                            toast("Saved. Force stop the app, then reopen.")
+                        }.setNegativeButton("Cancel", null).show()
+                }
+                9 -> try {
+                    startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(web.url)).setPackage("org.torproject.torbrowser"))
+                } catch (e: Exception) { toast("Install Tor Browser first") }
                 8 -> showText("Tor log", torText(), "tor-log.txt")
             }
             true
