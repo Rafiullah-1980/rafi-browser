@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (!on) { torProc?.destroy(); torProc = null }
+        keepAlive(on)
         if (on) try {
             if (torProc?.let { runCatching { it.exitValue() }.isFailure } != true) {
                 torLog.delete()
@@ -118,6 +119,13 @@ class MainActivity : ComponentActivity() {
     private val mainExecutorCompat = java.util.concurrent.Executor { Handler(Looper.getMainLooper()).post(it) }
 
     private fun torText() = if (torLog.exists()) torLog.readText().takeLast(20000) else "Tor has written no log."
+
+    private fun keepAlive(on: Boolean) {
+        val i = Intent(this, KeepAliveService::class.java)
+        if (!on) { stopService(i); return }
+        if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+    }
 
     private fun bridges() = "UseBridges 1\nClientTransportPlugin obfs4 exec ${applicationInfo.nativeLibraryDir}/liblyrebird.so\n" +
         assets.open("bridges.txt").bufferedReader().readLines().filter { it.isNotBlank() }.joinToString("") { "Bridge $it\n" }
