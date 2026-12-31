@@ -99,6 +99,10 @@ class MainActivity : ComponentActivity() {
         }
         if (on) try {
             if (!torLogFresh) { torLog.delete(); torLogFresh = true }
+            // Smaller TLS hello: classic key groups only (no post-quantum key share).
+            val ssl = File(filesDir, "openssl.cnf")
+            ssl.writeText("openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = def\n[def]\nGroups = x25519:prime256v1\n")
+            android.system.Os.setenv("OPENSSL_CONF", ssl.absolutePath, true)
             TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n")
             startService(Intent(this, TorService::class.java).setAction(TorService.ACTION_START))
         } catch (e: Exception) { toast("Tor did not start: ${e.message}") }
