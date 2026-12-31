@@ -13,11 +13,16 @@ import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
+import org.torproject.jni.TorService
 import org.json.*
 import java.io.File
 
 class MainActivity : ComponentActivity() {
-    private val homeUrl = "https://www.google.com"
+    private var tor = false
+    private val homeUrl get() = if (tor) "https://check.torproject.org" else "https://www.google.com"
     private val tabs = mutableListOf<WebView>()
     private var current = 0
     private val web get() = tabs[current]
@@ -72,14 +77,45 @@ class MainActivity : ComponentActivity() {
             if (web.canGoBack()) web.goBack() else if (tabs.size > 1) closeTab(current) else finish()
         }
 
+        // With Tor on, nothing loads until the proxy is in place.
+        if (prefs.getBoolean("tor", false)) setTor(true) { restoreTabs() } else restoreTabs()
+    }
+
+    private fun restoreTabs() {
         val saved = JSONArray(prefs.getString("tabs", "[]"))
         val last = prefs.getInt("current", 0)
         for (i in 0 until saved.length()) newTab(saved.getString(i))
         if (tabs.isEmpty()) newTab(homeUrl) else select(last.coerceIn(0, tabs.size - 1))
     }
 
+    // Uses the built-in Tor on port 9250. Until Tor is connected, pages fail; they do not go direct.
+    private fun setTor(on: Boolean, done: () -> Unit) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            toast("Update Android System WebView to use Tor. Nothing was loaded.")
+            return
+        }
+        if (on) try {
+            TorService.getTorrc(this).writeText("SOCKSPort 9250\n")
+            startService(Intent(this, TorService::class.java).setAction(TorService.ACTION_START))
+        } catch (e: Exception) { toast("Tor did not start: ${e.message}") }
+        val ready = Runnable { tor = on; prefs.edit().putBoolean("tor", on).apply(); done() }
+        if (on) ProxyController.getInstance().setProxyOverride(
+            ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:9250").build(), mainExecutorCompat, ready)
+        else ProxyController.getInstance().clearProxyOverride(mainExecutorCompat, ready)
+    }
+
+    private val mainExecutorCompat = java.util.concurrent.Executor { Handler(Looper.getMainLooper()).post(it) }
+
+    // Tabs are closed on switching, so a page opened through Tor is never reloaded directly.
+    private fun toggleTor() {
+        tabs.forEach { holder.removeView(it); it.destroy() }
+        tabs.clear(); desktop.clear(); current = 0
+        setTor(!tor) { newTab(homeUrl); toast(if (tor) "Tor starting. Wait a minute or more, then tap Reload" else "Tor OFF") }
+    }
+
     override fun onPause() {
         super.onPause()
+        if (tabs.isEmpty()) return
         prefs.edit().putString("tabs", JSONArray(tabs.map { it.url ?: homeUrl }).toString())
             .putInt("current", current).apply()
     }
@@ -103,7 +139,7 @@ class MainActivity : ComponentActivity() {
             }
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 if (view === tabs.getOrNull(current)) bar.setText(url)
-                if (!isReload && isWeb(url)) addHistory(url)
+                if (!tor && !isReload && isWeb(url)) addHistory(url)
             }
             override fun onPageFinished(view: WebView, url: String) = runExtensions(view, url)
         }
@@ -128,6 +164,8 @@ class MainActivity : ComponentActivity() {
         }
         w.setDownloadListener { url, agent, disposition, mime, _ ->
             if (!isWeb(url)) { toast("This download type is not supported"); return@setDownloadListener }
+            // Android's download manager ignores the proxy and would reveal the real IP.
+            if (tor) { toast("Downloads are blocked while Tor is on"); return@setDownloadListener }
             val req = DownloadManager.Request(Uri.parse(url))
             CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
             req.addRequestHeader("User-Agent", agent)
@@ -175,9 +213,10 @@ class MainActivity : ComponentActivity() {
 
     private fun showMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
-        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions")
+        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions", "Use Tor")
             .forEachIndexed { i, s -> menu.menu.add(0, i, i, s) }
         menu.menu.findItem(2).setCheckable(true).isChecked = web in desktop
+        menu.menu.findItem(7).setCheckable(true).isChecked = tor
         menu.setOnMenuItemClickListener {
             when (it.itemId) {
                 0 -> newTab(homeUrl)
@@ -187,6 +226,7 @@ class MainActivity : ComponentActivity() {
                 4 -> js("document.documentElement.outerHTML") { s -> showText("Page source", s, "page-source.txt") }
                 5 -> input("Run script on this page", "document.title") { code -> js(code) { r -> showText("Result", r, "result.txt") } }
                 6 -> showExtensions()
+                7 -> toggleTor()
             }
             true
         }
@@ -322,6 +362,7 @@ class MainActivity : ComponentActivity() {
 
     private fun toUrl(text: String): String = when {
         isWeb(text) -> text
+        !text.contains(' ') && text.substringBefore('/').endsWith(".onion") -> "http://$text"
         Patterns.WEB_URL.matcher(text).matches() -> "https://$text"
         else -> "https://www.google.com/search?q=" + Uri.encode(text)
     }
