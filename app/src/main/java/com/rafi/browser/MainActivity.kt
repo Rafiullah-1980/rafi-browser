@@ -16,12 +16,11 @@ import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
-import org.torproject.jni.TorService
 import org.json.*
 import java.io.File
 
 class MainActivity : ComponentActivity() {
-    companion object { private var torLogFresh = false }
+    companion object { private var torLogFresh = false; private var torProc: Process? = null }
     private val torLog by lazy { File(filesDir, "tor.log") }
     private val handler = Handler(Looper.getMainLooper())
     private var tor = false
@@ -97,14 +96,18 @@ class MainActivity : ComponentActivity() {
             toast("Update Android System WebView to use Tor. Nothing was loaded.")
             return
         }
+        if (!on) { torProc?.destroy(); torProc = null }
         if (on) try {
-            if (!torLogFresh) { torLog.delete(); torLogFresh = true }
-            // Smaller TLS hello: classic key groups only (no post-quantum key share).
-            val ssl = File(filesDir, "openssl.cnf")
-            ssl.writeText("openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = def\n[def]\nGroups = x25519:prime256v1\n")
-            android.system.Os.setenv("OPENSSL_CONF", ssl.absolutePath, true)
-            TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n" + bridges() + prefs.getString("torrc", "") + "\n")
-            startService(Intent(this, TorService::class.java).setAction(TorService.ACTION_START))
+            if (torProc?.let { runCatching { it.exitValue() }.isFailure } != true) {
+                torLog.delete()
+                val lib = applicationInfo.nativeLibraryDir
+                val torrc = File(filesDir, "torrc")
+                torrc.writeText("SOCKSPort 9250\nDataDirectory ${File(filesDir, "tordata").apply { mkdirs() }}\nLog notice file $torLog\n" +
+                    "__OwningControllerProcess ${android.os.Process.myPid()}\n" + bridges() + prefs.getString("torrc", "") + "\n")
+                val pb = ProcessBuilder("$lib/libTor.so", "-f", torrc.path, "--quiet")
+                pb.environment()["LD_LIBRARY_PATH"] = lib
+                torProc = pb.start()
+            }
         } catch (e: Exception) { toast("Tor did not start: ${e.message}") }
         val ready = Runnable { tor = on; prefs.edit().putBoolean("tor", on).apply(); done(); if (on) watchTor(0, -1) }
         if (on) ProxyController.getInstance().setProxyOverride(
