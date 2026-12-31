@@ -21,7 +21,7 @@ jobs:
           echo "b2f633359e1484912cd4edf5ea1290aebb0a9f3f1993f4efcf73cb8fe3e9b9b0  tb.tar.gz" | sha256sum -c
           mkdir -p tb app/src/main/jniLibs/arm64-v8a app/src/main/assets
           tar -xzf tb.tar.gz -C tb
-          cp "$(find tb -type f -iname '*lyrebird*' | head -1)" app/src/main/jniLibs/arm64-v8a/liblyrebird.so
+          cp "$(find tb -type f -iname '*lyrebird*' -size +1M | head -1)" app/src/main/jniLibs/arm64-v8a/liblyrebird.so
           cp "$(find tb -type f -name libTor.so | head -1)" app/src/main/jniLibs/arm64-v8a/libTor.so
           python3 -c "import json; print('\\n'.join(json.load(open('tb/tor/pluggable_transports/pt_config.json'))['bridges']['obfs4']))" > app/src/main/assets/bridges.txt
       - run: |
