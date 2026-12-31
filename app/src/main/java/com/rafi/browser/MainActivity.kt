@@ -20,7 +20,7 @@ import org.json.*
 import java.io.File
 
 class MainActivity : ComponentActivity() {
-    companion object { private var torLogFresh = false; private var torProc: Process? = null }
+    companion object { private var torLogFresh = false; private var torProc: java.lang.Process? = null }
     private val torLog by lazy { File(filesDir, "tor.log") }
     private val handler = Handler(Looper.getMainLooper())
     private var tor = false
