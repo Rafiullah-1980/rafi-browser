@@ -17,6 +17,13 @@ jobs:
         with:
           gradle-version: '9.3.1'
       - run: |
+          curl -fL --retry 3 -o tb.tar.gz https://archive.torproject.org/tor-package-archive/torbrowser/16.0.4/tor-expert-bundle-android-aarch64-16.0.4.tar.gz
+          echo "b2f633359e1484912cd4edf5ea1290aebb0a9f3f1993f4efcf73cb8fe3e9b9b0  tb.tar.gz" | sha256sum -c
+          mkdir -p tb app/src/main/jniLibs/arm64-v8a app/src/main/assets
+          tar -xzf tb.tar.gz -C tb
+          cp "$(find tb -type f -iname '*lyrebird*' | head -1)" app/src/main/jniLibs/arm64-v8a/liblyrebird.so
+          python3 -c "import json; print('\\n'.join(json.load(open('tb/tor/pluggable_transports/pt_config.json'))['bridges']['obfs4']))" > app/src/main/assets/bridges.txt
+      - run: |
           echo "$KEY" | base64 -d > "$RUNNER_TEMP/k.jks"
           KEYSTORE_FILE="$RUNNER_TEMP/k.jks" gradle assembleRelease
           . ./version.properties

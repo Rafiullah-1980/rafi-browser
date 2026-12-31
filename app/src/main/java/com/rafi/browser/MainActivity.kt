@@ -103,7 +103,7 @@ class MainActivity : ComponentActivity() {
             val ssl = File(filesDir, "openssl.cnf")
             ssl.writeText("openssl_conf = init\n[init]\nssl_conf = ssl\n[ssl]\nsystem_default = def\n[def]\nGroups = x25519:prime256v1\n")
             android.system.Os.setenv("OPENSSL_CONF", ssl.absolutePath, true)
-            TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n" + prefs.getString("torrc", "") + "\n")
+            TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n" + bridges() + prefs.getString("torrc", "") + "\n")
             startService(Intent(this, TorService::class.java).setAction(TorService.ACTION_START))
         } catch (e: Exception) { toast("Tor did not start: ${e.message}") }
         val ready = Runnable { tor = on; prefs.edit().putBoolean("tor", on).apply(); done(); if (on) watchTor(0, -1) }
@@ -115,6 +115,9 @@ class MainActivity : ComponentActivity() {
     private val mainExecutorCompat = java.util.concurrent.Executor { Handler(Looper.getMainLooper()).post(it) }
 
     private fun torText() = if (torLog.exists()) torLog.readText().takeLast(20000) else "Tor has written no log."
+
+    private fun bridges() = "UseBridges 1\nClientTransportPlugin obfs4 exec ${applicationInfo.nativeLibraryDir}/liblyrebird.so\n" +
+        assets.open("bridges.txt").bufferedReader().readLines().filter { it.isNotBlank() }.joinToString("") { "Bridge $it\n" }
 
     // Shows connection progress, then reloads the page once Tor is ready.
     private fun watchTor(tries: Int, last: Int) {
