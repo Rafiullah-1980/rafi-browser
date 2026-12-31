@@ -2,6 +2,8 @@ name: Build APK
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,9 +16,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rafi-browser-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+      - run: |
+          echo "$KEY" | base64 -d > "$RUNNER_TEMP/k.jks"
+          KEYSTORE_FILE="$RUNNER_TEMP/k.jks" gradle assembleRelease
+          . ./version.properties
+          APK=app/build/outputs/apk/release/app-release.apk
+          gh release create "v$VERSION_NAME" "$APK" --title "Rafi Browser $VERSION_NAME" --notes "Signed APK" || gh release upload "v$VERSION_NAME" "$APK" --clobber
+        env:
+          KEY: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
