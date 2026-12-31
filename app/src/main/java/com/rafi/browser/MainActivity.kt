@@ -21,6 +21,9 @@ import org.json.*
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    companion object { private var torLogFresh = false }
+    private val torLog by lazy { File(filesDir, "tor.log") }
+    private val handler = Handler(Looper.getMainLooper())
     private var tor = false
     private val homeUrl get() = if (tor) "https://check.torproject.org" else "https://www.google.com"
     private val tabs = mutableListOf<WebView>()
@@ -95,16 +98,29 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (on) try {
-            TorService.getTorrc(this).writeText("SOCKSPort 9250\n")
+            if (!torLogFresh) { torLog.delete(); torLogFresh = true }
+            TorService.getTorrc(this).writeText("SOCKSPort 9250\nLog notice file ${torLog.absolutePath}\n")
             startService(Intent(this, TorService::class.java).setAction(TorService.ACTION_START))
         } catch (e: Exception) { toast("Tor did not start: ${e.message}") }
-        val ready = Runnable { tor = on; prefs.edit().putBoolean("tor", on).apply(); done() }
+        val ready = Runnable { tor = on; prefs.edit().putBoolean("tor", on).apply(); done(); if (on) watchTor(0, -1) }
         if (on) ProxyController.getInstance().setProxyOverride(
             ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:9250").build(), mainExecutorCompat, ready)
         else ProxyController.getInstance().clearProxyOverride(mainExecutorCompat, ready)
     }
 
     private val mainExecutorCompat = java.util.concurrent.Executor { Handler(Looper.getMainLooper()).post(it) }
+
+    private fun torText() = if (torLog.exists()) torLog.readText().takeLast(20000) else "Tor has written no log."
+
+    // Shows connection progress, then reloads the page once Tor is ready.
+    private fun watchTor(tries: Int, last: Int) {
+        if (!tor || isDestroyed) return
+        val p = Regex("Bootstrapped (\\d+)%").findAll(torText()).lastOrNull()?.groupValues?.get(1)?.toInt() ?: 0
+        if (p == 100) { toast("Tor connected"); web.reload(); return }
+        if (p / 25 != last / 25 || last < 0) toast("Tor connecting: $p%")
+        if (tries >= 100) { showText("Tor not connected", torText(), "tor-log.txt"); return }
+        handler.postDelayed({ watchTor(tries + 1, p) }, 3000)
+    }
 
     // Tabs are closed on switching, so a page opened through Tor is never reloaded directly.
     private fun toggleTor() {
@@ -213,7 +229,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
-        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions", "Use Tor")
+        listOf("New tab", "Save page", "Desktop view", "History", "Page source", "Run script", "Extensions", "Use Tor", "Tor log")
             .forEachIndexed { i, s -> menu.menu.add(0, i, i, s) }
         menu.menu.findItem(2).setCheckable(true).isChecked = web in desktop
         menu.menu.findItem(7).setCheckable(true).isChecked = tor
@@ -227,6 +243,7 @@ class MainActivity : ComponentActivity() {
                 5 -> input("Run script on this page", "document.title") { code -> js(code) { r -> showText("Result", r, "result.txt") } }
                 6 -> showExtensions()
                 7 -> toggleTor()
+                8 -> showText("Tor log", torText(), "tor-log.txt")
             }
             true
         }
