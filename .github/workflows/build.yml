@@ -15,7 +15,7 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '9.3.1'
       - run: |
           echo "$KEY" | base64 -d > "$RUNNER_TEMP/k.jks"
           KEYSTORE_FILE="$RUNNER_TEMP/k.jks" gradle assembleRelease
