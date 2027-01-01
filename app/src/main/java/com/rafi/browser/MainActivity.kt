@@ -175,8 +175,9 @@ class MainActivity : ComponentActivity() {
                 if (view === tabs.getOrNull(current)) bar.setText(url)
                 if (!tor && !isReload && isWeb(url)) addHistory(url)
             }
-            override fun onPageFinished(view: WebView, url: String) = runExtensions(view, url)
+            override fun onPageFinished(view: WebView, url: String) { applyStyle(view); runExtensions(view, url) }
         }
+        w.settings.javaScriptEnabled = !prefs.getBoolean("nojs", false)
         w.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, value: Int) {
                 if (view !== tabs.getOrNull(current)) return
@@ -251,8 +252,20 @@ class MainActivity : ComponentActivity() {
             .forEachIndexed { i, s -> menu.menu.add(0, i, i, s) }
         menu.menu.findItem(2).setCheckable(true).isChecked = web in desktop
         menu.menu.findItem(7).setCheckable(true).isChecked = tor
+        listOf("Page colours", "Bookmark this page", "Bookmarks", "Save tabs as group", "Tab groups", "Block JavaScript", "Clear session")
+            .forEachIndexed { i, t -> menu.menu.add(0, 20 + i, 20 + i, t) }
+        menu.menu.findItem(25).setCheckable(true).isChecked = prefs.getBoolean("nojs", false)
         menu.setOnMenuItemClickListener {
             when (it.itemId) {
+                20 -> pageColours()
+                21 -> { val o = stored("marks"); o.put(web.title ?: web.url ?: "page", web.url); keep("marks", o); toast("Bookmarked") }
+                22 -> pick("Bookmarks", "marks") { v -> web.loadUrl(v.toString()) }
+                23 -> input("Group name", "My group") { n ->
+                    val o = stored("groups"); o.put(n, JSONArray(tabs.mapNotNull { t -> t.url })); keep("groups", o); toast("Group saved") }
+                24 -> pick("Tab groups", "groups") { v -> val a = v as JSONArray; for (i in 0 until a.length()) newTab(a.getString(i)) }
+                25 -> { val off = !prefs.getBoolean("nojs", false); prefs.edit().putBoolean("nojs", off).apply()
+                    tabs.forEach { t -> t.settings.javaScriptEnabled = !off }; web.reload() }
+                26 -> clearSession()
                 0 -> newTab(homeUrl)
                 1 -> savePage()
                 2 -> toggleDesktop()
@@ -352,6 +365,44 @@ class MainActivity : ComponentActivity() {
         AlertDialog.Builder(this).setTitle(title).setView(box)
             .setPositiveButton("OK") { _, _ -> done(box.text.toString()) }
             .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun stored(key: String) = org.json.JSONObject(prefs.getString(key, "{}") ?: "{}")
+    private fun keep(key: String, o: org.json.JSONObject) = prefs.edit().putString(key, o.toString()).apply()
+
+    // Tap a name to open it or delete it.
+    private fun pick(title: String, key: String, open: (Any) -> Unit) {
+        val o = stored(key)
+        val names = o.keys().asSequence().toList().sorted()
+        list(title, names) { i ->
+            AlertDialog.Builder(this).setTitle(names[i])
+                .setPositiveButton("Open") { _, _ -> open(o.get(names[i])) }
+                .setNegativeButton("Delete") { _, _ -> o.remove(names[i]); keep(key, o) }.show()
+        }.setNegativeButton("Close", null).show()
+    }
+
+    private fun pageColours() {
+        val names = listOf("Normal", "Dark", "Sepia")
+        list("Page colours", names) { i -> prefs.edit().putString("colour", names[i]).apply(); web.reload() }.show()
+    }
+
+    private fun applyStyle(view: WebView) {
+        val css = when (prefs.getString("colour", "Normal")) {
+            "Dark" -> "html{filter:invert(1) hue-rotate(180deg);background:#fff}img,video{filter:invert(1) hue-rotate(180deg)}"
+            "Sepia" -> "html{filter:sepia(.6)}"
+            else -> return
+        }
+        view.evaluateJavascript("(function(){var s=document.createElement('style');s.textContent='$css';document.documentElement.appendChild(s)})()", null)
+    }
+
+    // Removes tabs, cookies, cache and site data. Bookmarks, groups and history stay.
+    private fun clearSession() {
+        android.webkit.CookieManager.getInstance().removeAllCookies(null)
+        android.webkit.WebStorage.getInstance().deleteAllData()
+        web.clearCache(true)
+        tabs.forEach { holder.removeView(it); it.destroy() }
+        tabs.clear(); desktop.clear(); current = 0
+        newTab(homeUrl); toast("Session cleared")
     }
 
     // ---- Extensions (user scripts) ----
